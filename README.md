@@ -8,10 +8,12 @@ Bridge between [pi](https://github.com/badlogic/pi) coding agent and Neovim. Run
 
 The repo contains two components:
 
-1. **Pi extension** (`extension.ts`) — opens a unix socket when pi starts. External tools can send JSON messages to inject prompts into the active pi session.
-2. **Neovim plugin** (`lua/pi-nvim/`) — connects to that socket via libuv. Sends context from your editor to pi.
+1. **Pi extension** (`extension.ts`) — opens a Unix socket or Windows named pipe when pi starts. External tools can send JSON messages to inject prompts into the active pi session.
+2. **Neovim plugin** (`lua/pi-nvim/`) — connects to that local IPC endpoint via libuv. Sends context from your editor to pi.
 
-Discovery is automatic: the extension writes socket info to `/tmp/pi-nvim-sockets/`, and the Neovim plugin scans that directory, preferring sessions matching your cwd.
+Discovery is automatic and supports multiple pi processes. The extension writes one JSON manifest per process, and Neovim prefers the newest live session matching its cwd. Manifests are stored in `/tmp/pi-nvim-sessions/` on Unix and `%LOCALAPPDATA%\pi-nvim\sessions\` on Windows.
+
+On Unix the endpoint is a Unix domain socket. On Windows it is a named pipe such as `\\.\pipe\pi-nvim-<session-id>`; no Unix compatibility layer or local TCP port is required.
 
 ## Install
 
@@ -56,7 +58,7 @@ require("pi-nvim").setup({
 
 ## Usage
 
-Start pi in one terminal. Start Neovim in another. The pi extension automatically opens a socket on session start.
+Start pi in one terminal. Start Neovim in another. The pi extension automatically opens a local IPC endpoint and registers the session on startup.
 
 ### Commands
 
@@ -104,7 +106,7 @@ vim.keymap.set("n", "<leader>pi", ":PiPing<CR>")
 
 ## Protocol
 
-The socket accepts newline-delimited JSON:
+The Unix socket or Windows named pipe accepts newline-delimited JSON:
 
 ```json
 {"type": "prompt", "message": "your prompt here"}
@@ -119,10 +121,10 @@ Responses:
 {"ok": false, "error": "..."}
 ```
 
-This means you can also send prompts from any tool:
+On Unix, you can also send prompts from any tool that supports Unix sockets:
 
 ```bash
-echo '{"type":"prompt","message":"hello"}' | socat - UNIX-CONNECT:/tmp/pi-nvim-sockets/<hash>.sock
+echo '{"type":"prompt","message":"hello"}' | socat - UNIX-CONNECT:/tmp/pi-nvim-sessions/<session-id>.sock
 ```
 
 ## License

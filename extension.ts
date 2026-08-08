@@ -1,63 +1,97 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as net from "node:net";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 
 /**
- * pi-nvim: Exposes a unix socket so external tools (like a neovim plugin)
- * can send prompts/context into a running interactive pi session.
- *
- * Repo: https://github.com/carderne/pi-nvim
- *
- * Protocol: newline-delimited JSON over a unix socket.
- *
- * Commands:
- *   { "type": "prompt", "message": "..." }
- *   { "type": "prompt", "message": "...", "images": [...] }
- *   { "type": "ping" }
- *
- * Responses:
- *   { "ok": true }
- *   { "ok": true, "type": "pong" }
- *   { "ok": false, "error": "..." }
- *
- * Socket path: /tmp/pi-nvim-<hash-of-cwd>.sock
- * A symlink at /tmp/pi-nvim-latest.sock always points to the most recently
- * started session, so neovim can just connect there if there's only one.
- *
- * The socket path for a given cwd is also written to /tmp/pi-nvim-sockets/<hash>
- * as a plain text file containing the cwd, so neovim can list all running sessions.
+ * Exposes newline-delimited JSON over a local Unix socket or Windows named pipe.
+ * A per-session JSON manifest lets Neovim discover all running pi processes.
  */
 
-function cwdHash(cwd: string): string {
-  return crypto.createHash("md5").update(cwd).digest("hex").slice(0, 12);
+type Transport = "unix" | "pipe";
+
+interface SessionManifest {
+  id: string;
+  transport: Transport;
+  endpoint: string;
+  cwd: string;
+  pid: number;
+  startedAt: string;
 }
 
-function getSocketPath(cwd: string): string {
-  return path.join(SOCKETS_DIR, `${cwdHash(cwd)}-${process.pid}.sock`);
+const IS_WINDOWS = process.platform === "win32";
+const SESSION_DIR = IS_WINDOWS
+  ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), "pi-nvim", "sessions")
+  : path.join(os.tmpdir(), "pi-nvim-sessions");
+const LEGACY_LATEST_LINK = path.join(os.tmpdir(), "pi-nvim-latest.sock");
+
+function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-const SOCKETS_DIR = "/tmp/pi-nvim-sockets";
-const LATEST_LINK = "/tmp/pi-nvim-latest.sock";
+function removeStaleManifests(): void {
+  try {
+    for (const name of fs.readdirSync(SESSION_DIR)) {
+      if (!name.endsWith(".json")) continue;
+      const manifestPath = path.join(SESSION_DIR, name);
+      try {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as SessionManifest;
+        if (!Number.isInteger(manifest.pid) || !processIsAlive(manifest.pid)) {
+          fs.unlinkSync(manifestPath);
+          if (manifest.transport === "unix") {
+            try {
+              fs.unlinkSync(manifest.endpoint);
+            } catch {}
+          }
+        }
+      } catch {
+        try {
+          fs.unlinkSync(manifestPath);
+        } catch {}
+      }
+    }
+  } catch {}
+}
 
 export default function (pi: ExtensionAPI) {
   let server: net.Server | null = null;
-  let socketPath: string | null = null;
+  let manifest: SessionManifest | null = null;
+  let manifestPath: string | null = null;
 
   pi.on("session_start", async (_event, ctx) => {
-    const cwd = ctx.cwd;
-    // Ensure sockets directory exists
+    const id = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+    const transport: Transport = IS_WINDOWS ? "pipe" : "unix";
+    const endpoint = IS_WINDOWS
+      ? `\\\\.\\pipe\\pi-nvim-${id}`
+      : path.join(SESSION_DIR, `${id}.sock`);
+
     try {
-      fs.mkdirSync(SOCKETS_DIR, { recursive: true });
+      fs.mkdirSync(SESSION_DIR, { recursive: true });
+      removeStaleManifests();
     } catch {}
 
-    socketPath = getSocketPath(cwd);
+    if (!IS_WINDOWS) {
+      try {
+        fs.unlinkSync(endpoint);
+      } catch {}
+    }
 
-    // Clean up stale socket
-    try {
-      fs.unlinkSync(socketPath);
-    } catch {}
+    manifest = {
+      id,
+      transport,
+      endpoint,
+      cwd: ctx.cwd,
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+    };
+    manifestPath = path.join(SESSION_DIR, `${id}.json`);
 
     server = net.createServer((conn) => {
       let buffer = "";
@@ -67,35 +101,26 @@ export default function (pi: ExtensionAPI) {
         while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
           const line = buffer.slice(0, newlineIdx).trim();
           buffer = buffer.slice(newlineIdx + 1);
-          if (!line) continue;
-          handleMessage(line, conn, cwd);
+          if (line) handleMessage(line, conn);
         }
       });
       conn.on("error", () => {});
     });
 
-    server.listen(socketPath, () => {
-      // Update latest symlink
+    server.listen(endpoint, () => {
       try {
-        fs.unlinkSync(LATEST_LINK);
-      } catch {}
-      try {
-        fs.symlinkSync(socketPath!, LATEST_LINK);
+        fs.writeFileSync(manifestPath!, JSON.stringify(manifest), { mode: 0o600 });
       } catch {}
 
-      // Register in sockets directory for discovery
-      try {
-        fs.mkdirSync(SOCKETS_DIR, { recursive: true });
-        // Write a manifest file alongside the socket for discovery
-        fs.writeFileSync(
-          socketPath + ".info",
-          JSON.stringify({
-            cwd,
-            pid: process.pid,
-            startedAt: new Date().toISOString(),
-          }),
-        );
-      } catch {}
+      // Keep the legacy convenience symlink on Unix for external clients.
+      if (!IS_WINDOWS) {
+        try {
+          fs.unlinkSync(LEGACY_LATEST_LINK);
+        } catch {}
+        try {
+          fs.symlinkSync(endpoint, LEGACY_LATEST_LINK);
+        } catch {}
+      }
     });
 
     server.on("error", (err) => {
@@ -103,31 +128,24 @@ export default function (pi: ExtensionAPI) {
     });
   });
 
-  function handleMessage(raw: string, conn: net.Socket, _cwd: string) {
+  function handleMessage(raw: string, conn: net.Socket) {
     try {
       const msg = JSON.parse(raw);
-
       if (msg.type === "ping") {
         respond(conn, { ok: true, type: "pong" });
-        return;
-      }
-
-      if (msg.type === "prompt" && typeof msg.message === "string") {
-        // Exit kitty's scrollback viewer by switching to private screen mode
-        // and back. This snaps to the bottom without clearing scrollback history.
+      } else if (msg.type === "prompt" && typeof msg.message === "string") {
         process.stdout.write("\x1b[?1049h\x1b[?1049l");
         pi.sendUserMessage(msg.message, { deliverAs: "followUp" });
         respond(conn, { ok: true });
-        return;
+      } else {
+        respond(conn, { ok: false, error: `Unknown command type: ${msg.type}` });
       }
-
-      respond(conn, { ok: false, error: `Unknown command type: ${msg.type}` });
     } catch (e: any) {
       respond(conn, { ok: false, error: `Parse error: ${e.message}` });
     }
   }
 
-  function respond(conn: net.Socket, obj: any) {
+  function respond(conn: net.Socket, obj: unknown) {
     try {
       conn.write(JSON.stringify(obj) + "\n");
     } catch {}
@@ -138,34 +156,33 @@ export default function (pi: ExtensionAPI) {
       server.close();
       server = null;
     }
-    try {
-      fs.unlinkSync(socketPath!);
-    } catch {}
-    try {
-      // Clean up latest symlink if it points to us
-      const target = fs.readlinkSync(LATEST_LINK);
-      if (target === socketPath) fs.unlinkSync(LATEST_LINK);
-    } catch {}
-    try {
-      fs.unlinkSync(socketPath + ".info");
-    } catch {}
+    if (manifest?.transport === "unix") {
+      try {
+        fs.unlinkSync(manifest.endpoint);
+      } catch {}
+      try {
+        if (fs.readlinkSync(LEGACY_LATEST_LINK) === manifest.endpoint) {
+          fs.unlinkSync(LEGACY_LATEST_LINK);
+        }
+      } catch {}
+    }
+    if (manifestPath) {
+      try {
+        fs.unlinkSync(manifestPath);
+      } catch {}
+    }
   }
 
-  pi.on("session_shutdown", async () => {
-    cleanup();
-  });
-
-  // Also clean up on process exit
+  pi.on("session_shutdown", async () => cleanup());
   process.on("exit", cleanup);
 
   pi.registerCommand("pi-nvim-info", {
-    description: "Show pi-nvim socket path",
+    description: "Show pi-nvim IPC endpoint",
     handler: async (_args, ctx) => {
-      if (socketPath) {
-        ctx.ui.notify(`Socket: ${socketPath}`, "info");
-      } else {
-        ctx.ui.notify("pi-nvim not active", "warning");
-      }
+      ctx.ui.notify(
+        manifest ? `${manifest.transport}: ${manifest.endpoint}` : "pi-nvim not active",
+        manifest ? "info" : "warning",
+      );
     },
   });
 }

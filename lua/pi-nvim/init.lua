@@ -65,58 +65,70 @@ function M.setup(opts)
   end, { desc = "List running pi sessions" })
 end
 
---- Resolve the socket path to use.
---- Priority: config override > cwd-based > latest symlink
+local function session_dir()
+  if vim.fn.has("win32") == 1 then
+    local base = vim.env.LOCALAPPDATA
+    if not base or base == "" then base = vim.fn.stdpath("data") end
+    return base .. "\\pi-nvim\\sessions"
+  end
+  return (vim.env.TMPDIR or "/tmp") .. "/pi-nvim-sessions"
+end
+
+local function same_cwd(a, b)
+  if type(a) ~= "string" or type(b) ~= "string" then return false end
+  if vim.fn.has("win32") == 1 then
+    return a:gsub("\\", "/"):lower() == b:gsub("\\", "/"):lower()
+  end
+  return a == b
+end
+
+local function pid_is_alive(pid)
+  if type(pid) ~= "number" then return false end
+  local ok, result = pcall(vim.uv.kill, pid, 0)
+  return ok and result ~= nil
+end
+
+local function discover_sessions()
+  local pattern = session_dir() .. (vim.fn.has("win32") == 1 and "\\*.json" or "/*.json")
+  local ok, files = pcall(vim.fn.glob, pattern, false, true)
+  if not ok or not files then return {} end
+
+  local sessions = {}
+  for _, manifest_path in ipairs(files) do
+    local content_ok, content = pcall(vim.fn.readfile, manifest_path)
+    if content_ok and content and content[1] then
+      local parsed_ok, session = pcall(vim.json.decode, table.concat(content, "\n"))
+      if parsed_ok and session and type(session.endpoint) == "string"
+          and (session.transport == "unix" or session.transport == "pipe")
+          and pid_is_alive(session.pid) then
+        session.manifest_path = manifest_path
+        table.insert(sessions, session)
+      end
+    end
+  end
+  table.sort(sessions, function(a, b)
+    return (a.startedAt or "") > (b.startedAt or "")
+  end)
+  return sessions
+end
+
+--- Resolve the local IPC endpoint to use.
+--- Priority: config override > matching cwd > newest session > legacy Unix symlink
 --- @return string|nil
 function M.get_socket_path()
   if M.config.socket_path then
     return M.config.socket_path
   end
 
-  local sockets_dir = "/tmp/pi-nvim-sockets"
   local cwd = vim.uv.cwd()
-
-  -- Scan the sockets directory for .info files
-  local ok, files = pcall(vim.fn.glob, sockets_dir .. "/*.info", false, true)
-  if ok and files then
-    -- First pass: exact cwd match, prefer newest socket
-    local best_sock = nil
-    local best_mtime = 0
-    for _, info_path in ipairs(files) do
-      local content_ok, content = pcall(vim.fn.readfile, info_path)
-      if content_ok and content and content[1] then
-        local parsed_ok, info = pcall(vim.json.decode, content[1])
-        if parsed_ok and info then
-          local sock = info_path:sub(1, -6) -- strip ".info"
-          local stat = vim.uv.fs_stat(sock)
-          if info.cwd == cwd and stat then
-            if stat.mtime.sec > best_mtime then
-              best_mtime = stat.mtime.sec
-              best_sock = sock
-            end
-          end
-        end
-      end
-    end
-    if best_sock then return best_sock end
-
-    -- Second pass: any live session (newest)
-    for _, info_path in ipairs(files) do
-      local sock = info_path:sub(1, -6)
-      local stat = vim.uv.fs_stat(sock)
-      if stat then
-        if stat.mtime.sec > best_mtime then
-          best_mtime = stat.mtime.sec
-          best_sock = sock
-        end
-      end
-    end
-    if best_sock then return best_sock end
+  local sessions = discover_sessions()
+  for _, session in ipairs(sessions) do
+    if same_cwd(session.cwd, cwd) then return session.endpoint end
   end
+  if sessions[1] then return sessions[1].endpoint end
 
-  -- Fall back to latest symlink
-  local latest = "/tmp/pi-nvim-latest.sock"
-  if vim.uv.fs_stat(latest) then
+  local latest = (vim.env.TMPDIR or "/tmp") .. "/pi-nvim-latest.sock"
+  if vim.fn.has("win32") == 0 and vim.uv.fs_stat(latest) then
     return latest
   end
 
@@ -332,45 +344,7 @@ end
 
 --- List all running pi sessions.
 function M.list_sessions()
-  local sockets_dir = "/tmp/pi-nvim-sockets"
-  local ok, files = pcall(vim.fn.glob, sockets_dir .. "/*.info", false, true)
-  if not ok or not files or #files == 0 then
-    vim.notify("No pi sessions found", vim.log.levels.INFO)
-    return
-  end
-
-  local sessions = {}
-  for _, info_path in ipairs(files) do
-    local content_ok, content = pcall(vim.fn.readfile, info_path)
-    if content_ok and content and content[1] then
-      local parsed_ok, info = pcall(vim.json.decode, content[1])
-      if parsed_ok and info then
-        local sock = info_path:sub(1, -6)
-        local alive = vim.uv.fs_stat(sock) ~= nil
-        if alive then
-          -- Format start time as relative or short time
-          local started = ""
-          if info.startedAt then
-            local ok2, ts = pcall(function()
-              -- Parse ISO 8601: "2026-03-01T14:10:09.123Z"
-              local y, mo, d, h, mi, s = info.startedAt:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
-              if h and mi then
-                return string.format("%s:%s", h, mi)
-              end
-              return info.startedAt
-            end)
-            if ok2 then started = ts end
-          end
-          table.insert(sessions, {
-            cwd = info.cwd or "?",
-            pid = info.pid or "?",
-            started = started,
-            socket = sock,
-          })
-        end
-      end
-    end
-  end
+  local sessions = discover_sessions()
 
   if #sessions == 0 then
     vim.notify("No pi sessions found", vim.log.levels.INFO)
@@ -380,16 +354,17 @@ function M.list_sessions()
   local items = {}
   local current = M.get_socket_path()
   for _, s in ipairs(sessions) do
-    local marker = (current == s.socket) and "●" or "○"
-    local time_str = s.started ~= "" and string.format(" started %s", s.started) or ""
-    table.insert(items, string.format("%s %s [pid %s%s]", marker, s.cwd, s.pid, time_str))
+    local marker = (current == s.endpoint) and "●" or "○"
+    local started = s.startedAt and s.startedAt:match("T(%d+:%d+)") or nil
+    local time_str = started and string.format(" started %s", started) or ""
+    table.insert(items, string.format("%s %s [pid %s, %s%s]", marker, s.cwd or "?", s.pid or "?", s.transport, time_str))
   end
 
   vim.ui.select(items, { prompt = "Pi sessions:" }, function(choice, idx)
     if not choice or not idx then return end
     local session = sessions[idx]
     if session then
-      M.config.socket_path = session.socket
+      M.config.socket_path = session.endpoint
       vim.notify(string.format("Connected to pi at %s [pid %s]", session.cwd, session.pid), vim.log.levels.INFO)
     end
   end)
