@@ -32,7 +32,7 @@
   "homepage": "https://github.com/carderne/pi-nvim",
   "scripts": {
     "fmt": "oxfmt extension.ts",
-    "lint": "oxlint index.ts",
+    "lint": "oxlint extension.ts",
     "check": "tsc --noEmit",
     "ci:fmt": "oxfmt --check extension.ts",
     "ci:lint": "npm run lint",
